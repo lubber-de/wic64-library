@@ -1037,6 +1037,7 @@ https://stackoverflow.com/a/417184 for the rationale behind this limit.
 |CLIENT_ERROR|Malformed URL|
 |CLIENT_ERROR|No auth key, please log in at wic64.net|
 |CLIENT_ERROR|Time not synchronized yet|
+|CLIENT_ERROR|Failed to compute HMAC|
 |INTERNAL_ERROR|Failed to create HTTP client|
 |NETWORK_ERROR|Failed to open connection|
 |NETWORK_ERROR|Failed to follow redirect|
@@ -1093,6 +1094,7 @@ performing the request.
 |CLIENT_ERROR|Malformed URL|
 |CLIENT_ERROR|No auth key, please log in at wic64.net|
 |CLIENT_ERROR|Time not synchronized yet|
+|CLIENT_ERROR|Failed to compute HMAC|
 |INTERNAL_ERROR|Failed to create HTTP client|
 |NETWORK_ERROR|Failed to open connection|
 |NETWORK_ERROR|Failed to follow redirect|
@@ -1141,6 +1143,9 @@ example, when using PHP, the data will be accessible via `$_POST["data"]`.
 |CLIENT_ERROR|No URL specified|
 |CLIENT_ERROR|URL too long (max 2000 bytes)|
 |CLIENT_ERROR|Malformed URL|
+|CLIENT_ERROR|No auth key, please log in at wic64.net|
+|CLIENT_ERROR|Time not synchronized yet|
+|CLIENT_ERROR|Failed to compute HMAC|
 |INTERNAL_ERROR|Failed to create HTTP client|
 |NETWORK_ERROR|Failed to open connection|
 |NETWORK_ERROR|Failed to follow redirect|
@@ -1360,6 +1365,7 @@ The response will always be 45 bytes in size (44 characters + nullbyte).
 |CLIENT_ERROR|Invalid host|
 |CLIENT_ERROR|No auth key, please log in at wic64.net|
 |CLIENT_ERROR|Time not synchronized yet|
+|CLIENT_ERROR|Failed to compute HMAC|
 
 </details>
 
@@ -1371,17 +1377,21 @@ Call the wic64.net verify endpoint with the assertion and **your own hostname**
 (the host name your C64 program connects to, lowercase, without port):
 
 ```
-GET https://wic64.net/api/auth/v1/verify?assertion=<assertion>&host=<host>
+GET https://wic64.net/api/auth/v1/verify/?assertion=<assertion>&host=<host>
 ```
 
 or
 
 ```
-POST https://wic64.net/api/auth/v1/verify
+POST https://wic64.net/api/auth/v1/verify/
 Content-Type: application/json
 
 { "assertion": "<assertion>", "host": "<host>" }
 ```
+
+The trailing slash in `/api/auth/v1/verify/` is mandatory. Without it the
+server answers with a redirect (HTTP 301), and a POST loses its body on the
+way.
 
 The response always has HTTP status 200 (429 when rate limited):
 
@@ -1390,13 +1400,13 @@ The response always has HTTP status 200 (429 when rate limited):
 ```
 
 ```json
-{ "valid": false, "reason": "malformed | bad_signature | expired | replayed | unknown_user" }
+{ "valid": false, "reason": "malformed | unknown_user | bad_signature | expired | replayed | rate_limited" }
 ```
 
 Example (PHP):
 
 ```php
-$url = 'https://wic64.net/api/auth/v1/verify?' . http_build_query([
+$url = 'https://wic64.net/api/auth/v1/verify/?' . http_build_query([
     'assertion' => $_GET['a'] ?? '',
     'host'      => 'dev.example',   // your own hostname, never taken from the request
 ]);
@@ -1412,6 +1422,43 @@ if (!empty($result['valid'])) {
 Never trust a user id or MAC address you did not get from the verify endpoint.
 Use the `userid` to identify the user, and the `mac` if you want to bind
 settings to a specific WiC64.
+
+#### Errors
+
+**On the WiC64**
+
+If `%auth` can not be replaced, [`WIC64_HTTP_GET`](#WIC64_HTTP_GET),
+[`WIC64_HTTP_GET_ENCODED`](#WIC64_HTTP_GET_ENCODED) and
+[`WIC64_HTTP_POST_URL`](#WIC64_HTTP_POST_URL) fail with `CLIENT_ERROR` before
+any connection is made. [`WIC64_GET_AUTH`](#WIC64_GET_AUTH) fails the same
+way.
+
+|Message|Cause|What to do|
+|:------|:----|:---------|
+|No auth key, please log in at wic64.net|The WiC64 has no auth key: the user has not logged in to wic64.net with this WiC64 since updating to firmware 2.2.0, or the WiC64 was factory reset.|Ask the user to log in to wic64.net once on the C64 with this WiC64, e.g. in the WiC64 portal. Logging in with a web browser does not store the key.|
+|Time not synchronized yet|The WiC64 has not set its clock via the internet yet, usually in the first seconds after power on.|Wait a few seconds and try again.|
+|Malformed URL|No host name can be extracted from the URL.|Check the URL, it needs to start with `http://` or `https://` followed by a host name.|
+|Failed to compute HMAC|Internal error while signing the assertion.|Should not happen, retry.|
+|Invalid host|`WIC64_GET_AUTH` only: the host of the open connection is too long or empty.|Check the host passed to `WIC64_TCP_OPEN`.|
+|No open connection|`WIC64_GET_AUTH` only (`NETWORK_ERROR`): no TCP connection is open.|Open the connection with `WIC64_TCP_OPEN` first.|
+
+With the legacy protocol, all of these result in the response `!0`, except
+`No open connection`, which results in `!E`.
+
+**On your server**
+
+Once the request has been sent, the WiC64 has done its part: whether the
+assertion is accepted is decided by your server and the verify endpoint. Your
+server should tell the C64 program which `reason` it got, so it can react.
+
+|`reason`|Cause|What to do|
+|:-------|:----|:---------|
+|`malformed`|The assertion is not 44 characters of `A-Z a-z 0-9 - _`, has an unknown version, or `host` is empty.|Check that your server passes the assertion unchanged and sends `host`.|
+|`unknown_user`|The user does not exist, is blocked, or is not logged in at wic64.net.|Ask the user to log in to wic64.net again on the C64.|
+|`bad_signature`|The assertion was created for another host than the `host` your server sent, or the auth key on the WiC64 is outdated.|Send your own host name exactly as used in the URL (lowercase, without port). If it persists, the user should log in to wic64.net again on the C64.|
+|`expired`|The assertion is older than 60 seconds, or the clocks differ by more than 60 seconds.|Request a new assertion right before using it.|
+|`replayed`|The assertion was already verified, or a newer assertion of the same user was verified before. Assertions of one user must be verified in the order they were created.|Request a new assertion for every verification.|
+|`rate_limited`|More than 60 verify requests per minute from your server's IP address (HTTP 429).|Wait and retry, cache the result in your own session instead of verifying on every request.|
 
 #### Testing with your own server
 
